@@ -69,8 +69,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Watchdog.stop()
     }
 
-    private var secureInput = false
-
     private func poll() {
         permissions.refresh()
         if !permissions.tapRunning && permissions.accessibility {
@@ -81,17 +79,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if permissions.tapRunning && !permissions.accessibility {
             tap.stop()
             permissions.tapRunning = false
-            secureInput = false
             showOnboarding()
         }
         // While any app holds Secure Event Input (password fields, Terminal secure keyboard entry)
         // the tap receives no keys, so the system switcher takes over until it is released.
         guard permissions.tapRunning else { return }
         let secure = IsSecureEventInputEnabled()
-        if secure != secureInput {
-            secureInput = secure
-            Private.setNativeSwitcher(enabled: secure)
-        }
+        // Asserted on every poll: the watchdog re-enables the system switcher when TakeOff stalls,
+        // and it must be turned off again once TakeOff recovers.
+        Private.setNativeSwitcher(enabled: secure)
+        // A watchdog hang restore resumes slept apps behind our back; drop them from the sleeping set.
+        Freezer.shared.reconcile()
     }
 
     // MARK: menu bar
@@ -234,7 +232,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleLogin() {
         let service = SMAppService.mainApp
-        if service.status == .enabled { try? service.unregister() } else { try? service.register() }
+        do {
+            if service.status == .enabled { try service.unregister() } else { try service.register() }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Launch at login failed"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+        // The menu state is read back from the system, so it shows what actually happened.
+        if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
         rebuildMenu()
     }
 
@@ -266,13 +273,21 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--watchdog",
 Private.setNativeSwitcher(enabled: true)
 
 // Restore the system switcher and resume sleeping apps if we are killed rather than quit.
+// Dispatch sources run ordinary code on a private queue (not on the main thread, which may be the
+// thing that is hung), so the cleanup needs no async-signal-safe tricks. _exit skips atexit work.
+private let signalQueue = DispatchQueue(label: "takeoff.signals")
+private var signalSources: [DispatchSourceSignal] = []
 for sig in [SIGTERM, SIGINT, SIGHUP] {
-    signal(sig) { _ in
+    signal(sig, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
+    source.setEventHandler {
         Private.setNativeSwitcher(enabled: true)
-        Freezer.emergencyWake()
+        Freezer.shared.wakeAll()
         Watchdog.stop()
-        exit(0)
+        _exit(0)
     }
+    source.resume()
+    signalSources.append(source)
 }
 
 let app = NSApplication.shared

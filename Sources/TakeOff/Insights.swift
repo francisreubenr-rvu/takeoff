@@ -63,6 +63,13 @@ final class Insights {
             if let prev = self.frontPID, prev != app.processIdentifier { self.lastLeftFront[prev] = Date() }
             self.frontPID = app.processIdentifier
         }
+        // A pid can be reused by a new app; it must not inherit the old one's idle age.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.lastLeftFront.removeValue(forKey: app.processIdentifier)
+        }
     }
 
     /// Seconds since `pid` was last frontmost; 0 for the frontmost app; nil when never observed.

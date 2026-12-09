@@ -1,15 +1,7 @@
 import AppKit
 import Darwin
 
-// MARK: - Frozen pids in plain C memory
-
-/// Every pid currently stopped, mirrored here so the termination signal handlers can resume them
-/// without locks or allocation.
-private let frozenSlots = 4096
-private let frozenBuffer = UnsafeMutablePointer<Int32>.allocate(capacity: frozenSlots)
-private var frozenCount: Int32 = 0
-
-/// The same list on disk, for the watchdog to resume after a crash.
+/// Every pid currently stopped, kept on disk for the watchdog to resume after a crash or hang.
 enum SleepState {
     static var url: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -38,7 +30,7 @@ final class Freezer {
     /// App pid -> every pid stopped with it (the app first, then its descendants).
     private var frozen: [pid_t: [pid_t]] = [:]
 
-    private init() { frozenCount = 0 }
+    private init() {}
 
     var sleeping: Set<pid_t> {
         lock.lock(); defer { lock.unlock() }
@@ -91,14 +83,54 @@ final class Freezer {
     }
 
     /// Stops the process tree rooted at `pid`. Callers apply `canSleep` first.
+    /// Refuses when TakeOff sits below `pid`. Never stops a descendant that is itself a regular app
+    /// (it is a separate app the user can activate, and it is left running).
     @discardableResult
     func freeze(_ pid: pid_t) -> Bool {
-        let tree = Insights.tree(of: pid, children: Insights.childMap())
-        guard kill(pid, SIGSTOP) == 0 else { return false }
-        for p in tree.dropFirst() { kill(p, SIGSTOP) }
+        let children = Insights.childMap()
+        let me = getpid()
+        guard !Insights.tree(of: pid, children: children).contains(me) else { return false }
+        var tree: [pid_t] = [], stack = [pid]
+        while let p = stack.popLast() {
+            tree.append(p)
+            for c in children[p] ?? [] where !Self.isRegularApp(c) {
+                stack.append(c)
+            }
+        }
+        // Record and persist before stopping, so a kill landing mid-freeze still finds the pids.
         lock.lock(); frozen[pid] = tree; lock.unlock()
         persist()
+        guard kill(pid, SIGSTOP) == 0 else {
+            lock.lock(); frozen.removeValue(forKey: pid); lock.unlock()
+            persist()
+            return false
+        }
+        for p in tree.dropFirst() { kill(p, SIGSTOP) }
         return true
+    }
+
+    /// Drops every sleeping app that is gone or no longer stopped (the watchdog resumed it after a
+    /// hang, or something else did), so the panel and the window listing stop treating it as asleep.
+    func reconcile() {
+        lock.lock()
+        var dropped: [[pid_t]] = []
+        for (pid, tree) in frozen {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            let n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+            if n != size || info.pbi_status != UInt32(SSTOP) {
+                frozen.removeValue(forKey: pid)
+                dropped.append(tree)
+            }
+        }
+        lock.unlock()
+        guard !dropped.isEmpty else { return }
+        for tree in dropped { for p in tree.dropFirst() { kill(p, SIGCONT) } }
+        persist()
+    }
+
+    private static func isRegularApp(_ pid: pid_t) -> Bool {
+        NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
     }
 
     /// Resumes the app and everything stopped with it. Returns whether it was asleep.
@@ -115,21 +147,8 @@ final class Freezer {
         for pid in sleeping { wake(pid) }
     }
 
-    /// Async-signal-safe: reads only plain C memory. For the SIGTERM, SIGINT and SIGHUP handlers.
-    static func emergencyWake() {
-        var i: Int32 = 0
-        while i < frozenCount {
-            kill(frozenBuffer[Int(i)], SIGCONT)
-            i += 1
-        }
-    }
-
     private func persist() {
         lock.lock(); let all = frozen.values.flatMap { $0 }; lock.unlock()
-        let n = min(all.count, frozenSlots)
-        frozenCount = 0
-        for i in 0..<n { frozenBuffer[i] = all[i] }
-        frozenCount = Int32(n)
         SleepState.write(all)
     }
 }

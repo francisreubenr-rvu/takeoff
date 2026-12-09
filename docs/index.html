@@ -405,7 +405,7 @@ pre {
           <a class="btn btn-primary" href="https://github.com/francisreubenr-rvu/takeoff/releases/latest/download/TakeOff.dmg">Download for Mac</a>
           <a class="btn btn-ghost" href="https://github.com/francisreubenr-rvu/takeoff">View source</a>
         </div>
-        <div class="foot-row caps"><span>TakeOff 1.1</span><hr><span>MIT · Apple silicon · macOS 14+</span></div>
+        <div class="foot-row caps"><span>TakeOff 1.2.1</span><hr><span>MIT · Apple silicon · macOS 14+</span></div>
       </article>
     </section>
 
@@ -448,7 +448,7 @@ pre {
     </section>
 
     <section class="block" id="features">
-      <div class="block-head caps"><span>What it does</span><hr><span>07</span></div>
+      <div class="block-head caps"><span>What it does</span><hr><span>09</span></div>
       <h2>The switcher macOS should have shipped.</h2>
       <ol class="features">
         <li><span class="n caps">01</span><h3>Windows, not apps</h3><p>Two Chrome windows are two tiles. ⌘Tab goes to the window you were just in, even when it belongs to the same app.</p></li>
@@ -458,6 +458,8 @@ pre {
         <li><span class="n caps">05</span><h3>Act without switching</h3><p>Close, minimize, hide or quit the selected window straight from the panel.</p></li>
         <li><span class="n caps">06</span><h3>Live previews</h3><p>Optional window thumbnails, captured with ScreenCaptureKit when you allow Screen Recording.</p></li>
         <li><span class="n caps">07</span><h3>Two finishes</h3><p>Fluted smoked glass in dark mode, a milky iridescent slab in light mode. The edge moves like the surface of water.</p></li>
+        <li><span class="n caps">08</span><h3>Sleep apps</h3><p>⌘S pauses the selected app with SIGSTOP. It stays asleep until you switch back to it.</p></li>
+        <li><span class="n caps">09</span><h3>Idle detection</h3><p>An app left unused in the background, quiet on CPU and audio, triggers a notification. TakeOff never quits it for you.</p></li>
       </ol>
     </section>
 
@@ -479,9 +481,12 @@ pre {
         <tr><td><kbd>⌘ Tab</kbd> / <kbd>⌘ ⇧ Tab</kbd></td><td>Next / previous window</td></tr>
         <tr><td>Release <kbd>⌘</kbd></td><td>Switch to the selected window</td></tr>
         <tr><td>Quick tap</td><td>Jump back to the last window, no panel</td></tr>
+        <tr><td><kbd>Return</kbd> · <kbd>Space</kbd></td><td>Switch to the selected window</td></tr>
         <tr><td>Arrows</td><td>Move the selection</td></tr>
         <tr><td><kbd>⌘ W</kbd> · <kbd>⌘ M</kbd></td><td>Close · minimize window</td></tr>
         <tr><td><kbd>⌘ H</kbd> · <kbd>⌘ Q</kbd></td><td>Hide · quit app</td></tr>
+        <tr><td><kbd>⌘ S</kbd></td><td>Sleep · wake the selected app</td></tr>
+        <tr><td><kbd>⌘ `</kbd></td><td>Next window of the app (Group by app)</td></tr>
         <tr><td><kbd>Esc</kbd></td><td>Cancel</td></tr>
       </table>
     </section>
