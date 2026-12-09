@@ -166,11 +166,14 @@ struct LiquidBackdrop: View {
 
     var body: some View {
         let finish = Finish(dark: scheme == .dark, accents: Prefs.matchWallpaper ? model.accents : nil)
-        TimelineView(.animation(minimumInterval: nil, paused: !model.visible)) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !model.visible)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             let energy = model.energy(at: ctx.date)
-            let shape = LiquidShape(time: t, energy: energy,
-                                    focus: model.layout.center(model.selected), pointer: model.pointer)
+            let liquid = LiquidShape(time: t, energy: energy,
+                                     focus: model.layout.center(model.selected), pointer: model.pointer)
+            GeometryReader { geo in
+            // The edge is sampled once per frame; every layer below reuses this path.
+            let shape = liquid.path(in: CGRect(origin: .zero, size: geo.size))
             ZStack {
                 // Deep frost, then Liquid Glass refraction where the OS has it.
                 ZStack {
@@ -183,7 +186,7 @@ struct LiquidBackdrop: View {
 
                 shape.fill(finish.body)
                 blooms(t, finish).clipShape(shape)
-                ribs(finish).clipShape(shape)
+                Ribs(light: finish.ribLight, shade: finish.ribShade).clipShape(shape)
                 Image(nsImage: FrostGrain.image).resizable(resizingMode: .tile)
                     .blendMode(.overlay).opacity(finish.dark ? 0.6 : 1)
                     .clipShape(shape)
@@ -199,6 +202,7 @@ struct LiquidBackdrop: View {
                 // Bevel: bright upper lip, hairline all round.
                 shape.stroke(LinearGradient(colors: [finish.hairline, finish.hairline.opacity(0.25)],
                                             startPoint: .top, endPoint: .bottom), lineWidth: 1)
+            }
             }
         }
     }
@@ -219,17 +223,23 @@ struct LiquidBackdrop: View {
         .blendMode(f.dark ? .plusLighter : .normal)
         .allowsHitTesting(false)
     }
+}
 
-    /// Vertical reeded-glass flutes.
-    private func ribs(_ f: Finish) -> some View {
+/// Vertical reeded-glass flutes. Static: SwiftUI skips `body` while `light` and `shade` are unchanged,
+/// so the Canvas is not redrawn on each animation frame.
+private struct Ribs: View {
+    let light: Color
+    let shade: Color
+
+    var body: some View {
         Canvas { ctx, size in
             let pitch: CGFloat = 11
             var x: CGFloat = 0
             while x < size.width {
                 let rect = CGRect(x: x, y: 0, width: pitch, height: size.height)
                 ctx.fill(Path(rect), with: .linearGradient(
-                    Gradient(stops: [.init(color: f.ribLight, location: 0), .init(color: .clear, location: 0.45),
-                                     .init(color: f.ribShade, location: 1)]),
+                    Gradient(stops: [.init(color: light, location: 0), .init(color: .clear, location: 0.45),
+                                     .init(color: shade, location: 1)]),
                     startPoint: CGPoint(x: rect.minX, y: 0), endPoint: CGPoint(x: rect.maxX, y: 0)))
                 x += pitch
             }

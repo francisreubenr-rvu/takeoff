@@ -25,10 +25,22 @@ enum Private {
     private static let remoteToken = sym("_AXUIElementCreateWithRemoteToken", RemoteTokenFn.self)
     private static let getPSN = sym("GetProcessForPID", GetPSNFn.self)
     private static let setFront = sym("_SLPSSetFrontProcessWithOptions", SetFrontFn.self)
+    private typealias PostEventFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> Int32
+    private static let postEvent = sym("SLPSPostEventRecordTo", PostEventFn.self)
     private typealias ConnFn = @convention(c) () -> Int32
     private typealias SpacesFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
     private static let mainConnection = sym("SLSMainConnectionID", ConnFn.self)
     private static let copySpaces = sym("SLSCopySpacesForWindows", SpacesFn.self)
+
+    /// Logs each missing private symbol once, so a degraded switcher leaves a trace in the system log.
+    private static let audit: Void = {
+        let missing = [("_AXUIElementGetWindow", getWindow != nil), ("CGSSetSymbolicHotKeyEnabled", setHotKey != nil),
+                       ("_AXUIElementCreateWithRemoteToken", remoteToken != nil), ("GetProcessForPID", getPSN != nil),
+                       ("_SLPSSetFrontProcessWithOptions", setFront != nil), ("SLPSPostEventRecordTo", postEvent != nil),
+                       ("SLSMainConnectionID", mainConnection != nil), ("SLSCopySpacesForWindows", copySpaces != nil)]
+            .filter { !$0.1 }.map(\.0)
+        if !missing.isEmpty { NSLog("TakeOff: private symbols missing, features degraded: %@", missing.joined(separator: ", ")) }
+    }()
 
     /// Of `ids`, the windows that belong to at least one Space. A window an app closed but kept
     /// alive (ordered out for reuse) still exists in the window server, yet sits on no Space.
@@ -43,6 +55,7 @@ enum Private {
     }
 
     static func windowID(_ element: AXUIElement) -> CGWindowID? {
+        _ = audit
         guard let fn = getWindow else { return nil }
         var id: CGWindowID = 0
         guard fn(element, &id) == .success, id != 0 else { return nil }
@@ -51,6 +64,7 @@ enum Private {
 
     /// Symbolic hotkeys 1 and 2 are the system Cmd+Tab and Cmd+Shift+Tab.
     static func setNativeSwitcher(enabled: Bool) {
+        _ = audit
         guard let fn = setHotKey else { return }
         _ = fn(1, enabled)
         _ = fn(2, enabled)
@@ -71,12 +85,39 @@ enum Private {
         return fn(token as CFData)?.takeRetainedValue()
     }
 
+    /// False when the SkyLight fronting symbols are missing; callers then fall back to Accessibility.
+    static var canFrontWindow: Bool { getPSN != nil && setFront != nil }
+
     /// Brings one specific window (and its Space) to the front.
     static func setFrontWindow(pid: pid_t, windowID: CGWindowID) {
         guard let getPSN, let setFront else { return }
         var psn = ProcessSerialNumber()
         guard getPSN(pid, &psn) == noErr else { return }
         _ = setFront(&psn, windowID, 0x200) // kCPSUserGenerated
+        makeKeyWindow(&psn, windowID)
+    }
+
+    /// Fronts an app that has no window to target (window id 0).
+    static func setFrontProcess(pid: pid_t) {
+        guard let getPSN, let setFront else { return }
+        var psn = ProcessSerialNumber()
+        guard getPSN(pid, &psn) == noErr else { return }
+        _ = setFront(&psn, 0, 0x200)
+    }
+
+    /// Fronting a window does not make it the key window, so keystrokes would still go nowhere until
+    /// a click. Two synthetic window-server events (the technique AltTab uses) hand it key status.
+    private static func makeKeyWindow(_ psn: inout ProcessSerialNumber, _ windowID: CGWindowID) {
+        guard let postEvent else { return }
+        var bytes = [UInt8](repeating: 0, count: 0xf8)
+        bytes[0x04] = 0xf8
+        bytes[0x3a] = 0x10
+        withUnsafeBytes(of: windowID) { for (i, b) in $0.enumerated() { bytes[0x3c + i] = b } }
+        for i in 0x20..<0x30 { bytes[i] = 0xff }
+        for kind: UInt8 in [0x01, 0x02] {
+            bytes[0x08] = kind
+            _ = postEvent(&psn, &bytes)
+        }
     }
 }
 
@@ -154,6 +195,9 @@ final class WindowIndex {
     private var attempted: Set<CGWindowID> = []
     private var observers: [pid_t: AXObserver] = [:]
     private var refreshing = false
+    /// A refresh requested while one is in flight runs once more when it ends.
+    private var refreshQueued = false
+    private var queuedCompletion: (() -> Void)?
 
     // MARK: recency
 
@@ -185,7 +229,8 @@ final class WindowIndex {
         var observer: AXObserver?
         guard AXObserverCreate(pid, focusCallback, &observer) == .success, let observer else { return }
         let appEl = AXUIElementCreateApplication(pid)
-        for note in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification] {
+        for note in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+                     kAXWindowCreatedNotification] {
             AXObserverAddNotification(observer, appEl, note as CFString, nil)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
@@ -207,7 +252,11 @@ final class WindowIndex {
 
     /// Resolves AX elements for every app window not yet known, in the background.
     func refresh(completion: (() -> Void)? = nil) {
-        guard !refreshing else { return }
+        guard !refreshing else {
+            refreshQueued = true
+            if let completion { queuedCompletion = completion }
+            return
+        }
         refreshing = true
         // A stopped process cannot answer Accessibility, so sleeping apps are left out.
         let asleep = Freezer.shared.sleeping
@@ -261,15 +310,30 @@ final class WindowIndex {
                 Thumbnails.cache = Thumbnails.cache.filter { alive.contains($0.key) }
                 // Only worth re-listing when windows on other Spaces were newly found.
                 if foundAny { completion?() }
+                if self.refreshQueued {
+                    self.refreshQueued = false
+                    let next = self.queuedCompletion
+                    self.queuedCompletion = nil
+                    self.refresh(completion: next)
+                }
             }
         }
     }
 
     private func bruteForce(pid: pid_t, wanted: Set<CGWindowID>) -> [CGWindowID: AXUIElement] {
         var found: [CGWindowID: AXUIElement] = [:]
+        var timeouts = 0
         for elementID: UInt64 in 0..<1000 {
             guard let el = Private.remoteElement(pid: pid, elementID: elementID) else { continue }
             AXUIElementSetMessagingTimeout(el, 0.05)
+            // An unresponsive app answers every probe with a timeout: give up on it for this pass.
+            var role: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .cannotComplete {
+                timeouts += 1
+                if timeouts >= 2 { break }
+                continue
+            }
+            timeouts = 0
             guard let id = Private.windowID(el), wanted.contains(id), AX.isUserWindow(el) else { continue }
             found[id] = el
             if found.count == wanted.count { break }
@@ -280,9 +344,13 @@ final class WindowIndex {
 
 private func focusCallback(_ observer: AXObserver, _ element: AXUIElement, _ note: CFString,
                            _ refcon: UnsafeMutableRawPointer?) {
+    // Only the frontmost app's changes count as use; a background app opening a window must not jump the order.
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(element, &pid) == .success,
+          pid == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
     var target = element
-    if CFEqual(note, kAXFocusedWindowChangedNotification as CFString) == false,
-       let w = AX.element(element, kAXMainWindowAttribute) {
+    // A window created while its app is already active (Cmd+N) gets no focus event, so stamp it here.
+    if CFEqual(note, kAXMainWindowChangedNotification as CFString), let w = AX.element(element, kAXMainWindowAttribute) {
         target = w
     }
     if let id = Private.windowID(target) { WindowIndex.shared.stamp(id) }
@@ -309,6 +377,9 @@ enum WindowService {
     /// Windows each app had when last listed, kept so a sleeping app can still be shown.
     /// Touched only by `list`, which runs on one serial queue.
     private static var lastListing: [pid_t: [WindowItem]] = [:]
+    /// When an app last failed to answer for its window list; it is skipped for a few seconds so one
+    /// hung app does not add its timeout to every Cmd+Tab. Same single-queue access as `lastListing`.
+    private static var unresponsive: [pid_t: Date] = [:]
 
     /// Every user window of every regular app, on every Space, most recently used first.
     static func list(includeWindowless: Bool, recency: [CGWindowID: TimeInterval]) -> [WindowItem] {
@@ -337,7 +408,7 @@ enum WindowService {
             let icon = app.icon ?? NSWorkspace.shared.icon(for: .application)
             // A stopped app cannot answer Accessibility (the call would block), so it keeps its last listing.
             var appItems: [WindowItem]
-            if Freezer.shared.isSleeping(pid) {
+            if Freezer.shared.isSleeping(pid) || (unresponsive[pid].map { -$0.timeIntervalSinceNow < 5 } ?? false) {
                 appItems = lastListing[pid] ?? []
             } else {
                 appItems = []
@@ -346,7 +417,10 @@ enum WindowService {
 
                 var elements: [(CGWindowID?, AXUIElement)] = []
                 var seen: Set<CGWindowID> = []
-                for w in AX.attr(appEl, kAXWindowsAttribute) as? [AXUIElement] ?? [] where AX.isUserWindow(w) {
+                var windowsRef: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef)
+                if status == .cannotComplete { unresponsive[pid] = Date() } else { unresponsive[pid] = nil }
+                for w in windowsRef as? [AXUIElement] ?? [] where AX.isUserWindow(w) {
                     let id = Private.windowID(w)
                     if let id { seen.insert(id) }
                     elements.append((id, w))
@@ -384,6 +458,7 @@ enum WindowService {
             }
         }
         lastListing = lastListing.filter { livePIDs.contains($0.key) }
+        unresponsive = unresponsive.filter { livePIDs.contains($0.key) }
 
         return ranked.sorted { a, b in
             if a.group != b.group { return a.group < b.group }
@@ -393,34 +468,84 @@ enum WindowService {
         }.map(\.item)
     }
 
+    /// Serial queue for the Accessibility half of `focus`, so it never waits behind a window listing.
+    private static let focusQueue = DispatchQueue(label: "takeoff.focus", qos: .userInteractive)
+    /// Bumped on every `focus` call (main thread only); a delayed re-assert for an older call is dropped.
+    private static var focusGeneration = 0
+
+    /// Call on the main thread. The part that grants key focus (SkyLight, no Accessibility) runs
+    /// here and fast; every Accessibility call runs on `focusQueue`, so a hung app cannot stall the event tap.
     static func focus(_ item: WindowItem) {
+        let queue = focusQueue
+        focusGeneration += 1
+        let generation = focusGeneration
         guard let app = NSRunningApplication(processIdentifier: item.pid) else { return }
         // A stopped app cannot answer Accessibility, so it wakes before any AX call below.
         let wasAsleep = Freezer.shared.wake(item.pid)
         if app.isHidden { app.unhide() }
-        let appEl = AXUIElementCreateApplication(item.pid)
+        let pid = item.pid
+        let wid = item.windowID
+        if let wid { WindowIndex.shared.stamp(wid) }
+
+        // Order is AltTab's: setFront, then makeKeyWindow (both inside setFrontWindow), then AXRaise.
+        // A minimized window is restored first (an AX call), so it fronts from the queue instead.
+        // Without the SkyLight symbols a window target is fronted the way an app-only target is: over AX.
+        let viaAX = wid == nil || !Private.canFrontWindow
+        if let wid, !item.isMinimized, !viaAX {
+            Private.setFrontWindow(pid: pid, windowID: wid)
+        } else if wid == nil {
+            Private.setFrontProcess(pid: pid)
+        }
 
         func raise() {
             guard let w = item.axWindow else { return }
-            AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementSetMessagingTimeout(w, 0.15)
+            // kAXMain is set only for targets without a window id; with one, makeKeyWindow already
+            // decided the key window and Chromium re-picks its own if main is forced afterwards.
+            if viaAX { AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue) }
             AXUIElementPerformAction(w, kAXRaiseAction as CFString)
         }
 
-        if let w = item.axWindow, item.isMinimized {
-            AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        /// True when the app is frontmost and its focused window is the one we asked for.
+        func settled() -> Bool {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            guard let wid else { return true }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.15)
+            guard let focused = AX.element(appEl, kAXFocusedWindowAttribute), let id = Private.windowID(focused)
+            else { return false }
+            return id == wid
         }
-        if let id = item.windowID {
-            WindowIndex.shared.stamp(id)
-            // Switches to the window's Space (other desktop or full-screen) and fronts that exact window.
-            Private.setFrontWindow(pid: item.pid, windowID: id)
+
+        queue.async {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.15)
+            if let w = item.axWindow, item.isMinimized {
+                AXUIElementSetMessagingTimeout(w, 0.15)
+                AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                if let wid { Private.setFrontWindow(pid: pid, windowID: wid) }
+            }
+            raise()
+            if viaAX {
+                // Activation from a non-active app may be ignored on macOS 14+, so also ask over AX.
+                app.activate()
+                AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
+            // Setting kAXFrontmost after makeKeyWindow is deliberately skipped when a window id exists:
+            // some apps (Chromium, Electron) then re-pick their own key window.
+
+            // Re-assert once if the app finished activating later than the first call and took key elsewhere.
+            // Dropped when another focus call has happened since, so a stale one cannot steal focus back.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (wasAsleep ? 0.4 : 0.08)) {
+                guard generation == focusGeneration else { return }
+                queue.async {
+                    if !settled() {
+                        if let wid { Private.setFrontWindow(pid: pid, windowID: wid) } else { Private.setFrontProcess(pid: pid) }
+                        raise()
+                    }
+                }
+            }
         }
-        raise()
-        AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        if item.windowID == nil { app.activate() }
-        // The app may re-front its own main window while activating; raise ours again after it settles.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { raise() }
-        // A woken app needs a moment before it answers Accessibility.
-        if wasAsleep { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { raise() } }
     }
 
     static func close(_ item: WindowItem) {

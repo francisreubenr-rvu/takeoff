@@ -211,7 +211,8 @@ final class SwitcherController {
         model.idle = IdleMonitor.shared.idleFor
         model.asleep = Freezer.shared.sleeping
         model.memberIndex = 0
-        model.selected = ((pendingDelta % items.count) + items.count) % items.count
+        let n = model.items.count
+        model.selected = ((pendingDelta % n) + n) % n
         model.lastImpulse = Date()
         applyLayout()
         if pendingCommit { commit(); return }   // ⌘ released before the list arrived
@@ -231,14 +232,23 @@ final class SwitcherController {
         if !panelShown { showWork?.cancel(); present() }
     }
 
+    /// Up/Down: moves by a row and stops at the first or last tile instead of wrapping.
+    private func stepClamped(_ delta: Int) {
+        guard loaded else { return }
+        let n = model.items.count
+        guard n > 0 else { return }
+        model.select(min(max(model.selected + delta, 0), n - 1))
+        if !panelShown { showWork?.cancel(); present() }
+    }
+
     func handleKey(_ code: Int) {
         switch code {
         case 53: cancel()                              // esc
         case 36, 76, 49: commit()                      // return, enter, space
         case 123: step(-1)                             // left
         case 124: step(1)                              // right
-        case 125: step(model.layout.columns)           // down
-        case 126: step(-model.layout.columns)          // up
+        case 125: stepClamped(model.layout.columns)    // down
+        case 126: stepClamped(-model.layout.columns)   // up
         case 13: act(WindowService.close)              // W
         case 46: act(WindowService.minimize)           // M
         case 4: act(WindowService.hide)                // H
@@ -427,8 +437,12 @@ final class SwitcherController {
     }
 
     private func loadThumbnails() {
-        guard model.layout.thumbs else { return }
         let ids = (model.grouped ? model.members.values.flatMap { $0 } : model.items).compactMap(\.windowID)
+        // Drop previews of windows that are gone so closed windows' images are freed.
+        let live = Set(ids)
+        let kept = model.thumbs.filter { live.contains($0.key) }
+        if kept.count != model.thumbs.count { model.thumbs = kept }
+        guard model.layout.thumbs else { return }
         for id in ids where model.thumbs[id] == nil {
             if let cached = Thumbnails.cache[id] { model.thumbs[id] = NSImage(cgImage: cached, size: .zero) }
         }
@@ -443,7 +457,6 @@ final class SwitcherController {
 final class HotkeyTap {
     private var tap: CFMachPort?
     private let controller: SwitcherController
-    var isRunning: Bool { tap != nil }
 
     init(controller: SwitcherController) { self.controller = controller }
 
@@ -475,14 +488,19 @@ final class HotkeyTap {
 
     fileprivate func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(event)
+        let c = controller
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            // The Cmd release may have been lost while the tap was off; reconcile with the real state.
+            if c.isActive && !CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) {
+                c.isActive = false
+                DispatchQueue.main.async { c.commit() }
+            }
             return pass
         }
         let flags = event.flags
         let cmd = flags.contains(.maskCommand)
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
-        let c = controller
 
         switch type {
         case .keyDown:
@@ -496,7 +514,14 @@ final class HotkeyTap {
                 return nil
             }
             if c.isActive {
-                DispatchQueue.main.async { c.handleKey(code) }
+                if cmd {
+                    DispatchQueue.main.async { c.handleKey(code) }
+                    return nil
+                }
+                // Active without Cmd held: the release was missed. Finish the switch and swallow the key,
+                // which would otherwise be typed into the app being left.
+                c.isActive = false
+                DispatchQueue.main.async { c.commit() }
                 return nil
             }
         case .keyUp:
