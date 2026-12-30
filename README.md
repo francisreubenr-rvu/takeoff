@@ -33,6 +33,10 @@ macOS ⌘Tab switches apps, not windows. With two windows of the same app open, 
 | **True recent order** | Focus is tracked in every app, so the order is the order you worked in. |
 | **Tinted by your wallpaper** | The two dominant hues of your desktop picture become the light inside the glass. |
 | **Act without switching** | Close, minimize, hide or quit the selected window from the panel. |
+| **See what an app costs** | Memory, CPU, uptime and idle time for the selected app, with your Mac's own load beside it. |
+| **Put an app to sleep** | Freeze an idle app so it uses no CPU. Pick it again and it carries on where it was. |
+| **Idle apps stand out** | Apps you haven't touched for two hours fade in the panel. You choose the time, and TakeOff never quits anything by itself. |
+| **Room for crowds** | With too many windows for tiles, the panel turns into a list. You can also group windows by app. |
 | **Live previews** | Optional window thumbnails via ScreenCaptureKit. |
 | **Two finishes** | Fluted smoked glass in dark mode, a milky iridescent slab in light mode, with an edge that moves like water. |
 
@@ -48,6 +52,7 @@ macOS ⌘Tab switches apps, not windows. With two windows of the same app open, 
 | Arrows | Move the selection |
 | `⌘ W` / `⌘ M` | Close / minimize window |
 | `⌘ H` / `⌘ Q` | Hide / quit app |
+| `⌘ S` | Put the app to sleep, or wake it |
 | `Esc` | Cancel |
 
 ## Install
@@ -60,7 +65,10 @@ macOS ⌘Tab switches apps, not windows. With two windows of the same app open, 
 3. Grant **Accessibility** when asked (required: catches ⌘Tab and raises the exact window).
 4. Optional: grant **Screen Recording** for live previews, then quit and reopen.
 
-The system switcher is turned off while TakeOff runs and restored when it quits. Settings live in the menu bar icon: previews, apps without windows, match wallpaper, launch at login.
+The system switcher is turned off while TakeOff runs and restored when it quits, and a small helper restores it even after a crash. Settings live in the menu bar icon: previews, apps without windows, match wallpaper, idle time, launch at login.
+
+> [!NOTE]
+> A sleeping app keeps its documents and memory but drops calls and network connections. TakeOff won't freeze Apple's apps or the one you're using.
 
 **Requirements:** Apple silicon, macOS 14 or later. Liquid Glass refraction on macOS 26+.
 
@@ -82,6 +90,16 @@ Produces `build/TakeOff.app` and `dist/TakeOff.dmg`. Builds are ad-hoc signed by
 | Switching Spaces | Fronting the exact window, then raising it through Accessibility |
 | Glass | SwiftUI over a behind-window blur, Liquid Glass where available, a procedurally displaced edge |
 | Wallpaper tint | The desktop picture downsampled and binned by hue, weighted by vividness |
+| Sleep and wake | `SIGSTOP` and `SIGCONT` to the app and its helper processes |
+| Crash watchdog | A second copy of TakeOff that watches the first, restores ⌘Tab and wakes sleeping apps |
+
+```text
+Sources/TakeOff/    the app, in Swift
+scripts/            draws the icon
+docs/               the website
+notes/              roadmap, checkpoint and review for 1.2
+build.sh            builds the app and the disk image
+```
 
 ## License
 

@@ -6,7 +6,7 @@
 
 | # | Item | Status |
 |---|---|---|
-| 0 | Roast-loop bug fixes (see ROAST.md) | done, in this branch |
+| 0 | Roast-loop bug fixes (see review-1.2.md) | done, in this branch |
 | 1 | App insights in the panel (CPU, memory, GPU, uptime, idle time) | done, unverified on 20+ real windows |
 | 2 | Overflow tiers for 20+ apps | done (list tier, group by app), unverified on 20+ real windows |
 | 3 | Idle app management (detect, suggest, act) | built (A: notify-only). Detection, dimming, tag, menu, notification code compiled; the notification banner and the 2 h threshold were not observed end to end (see section 3) |
@@ -100,7 +100,7 @@ Browsers never receive ⌘Tab (macOS takes it first), so the demo uses keys a pa
 
 ## 6. Crash watchdog
 
-A tiny helper launched alongside TakeOff re-enables the system ⌘Tab and resumes sleeping apps if the main process dies without cleanup. Closes the last item in ROAST.md.
+A tiny helper launched alongside TakeOff re-enables the system ⌘Tab and resumes sleeping apps if the main process dies without cleanup. Closes the last item in review-1.2.md.
 
 | Piece | State |
 |---|---|
